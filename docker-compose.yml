@@ -1,0 +1,527 @@
+version: "3.9"
+
+services:
+  db:
+    image: mariadb:10.6
+    container_name: erpnext_db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --skip-innodb-read-only-compressed
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "--password=${DB_ROOT_PASSWORD}"]
+      interval: 5s
+      retries: 20
+    volumes:
+      - db-data:/var/lib/mysql
+
+  redis-cache:
+    image: redis:6.2-alpine
+    container_name: erpnext_redis_cache
+    restart: unless-stopped
+
+  redis-queue:
+    image: redis:6.2-alpine
+    container_name: erpnext_redis_queue
+    restart: unless-stopped
+    volumes:
+      - redis-queue-data:/data
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    container_name: erpnext_mailhog
+    restart: unless-stopped
+    hostname: smtp
+    networks:
+      default:
+        aliases:
+          - smtp.local
+
+  configurator:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_configurator
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SOCKETIO_PORT: "9000"
+    entrypoint: bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+        ls -1 apps > sites/apps.txt
+        bench set-config -g db_host $$DB_HOST
+        bench set-config -gp db_port $$DB_PORT
+        bench set-config -g redis_cache "redis://$$REDIS_CACHE"
+        bench set-config -g redis_queue "redis://$$REDIS_QUEUE"
+        bench set-config -g redis_socketio "redis://$$REDIS_QUEUE"
+        bench set-config -gp socketio_port $$SOCKETIO_PORT
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  create-site:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_create_site
+    restart: "no"
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+    environment:
+      SITE_NAME: ${SITE_NAME}
+      DB_HOST: db
+      DB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      ERPNEXT_ADMIN_PASSWORD: ${ERPNEXT_ADMIN_PASSWORD}
+    entrypoint: bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+        if [ -f "sites/${SITE_NAME}/site_config.json" ]; then
+          echo "Site ${SITE_NAME} already exists, skipping creation"
+          exit 0
+        fi
+        wait-for-it db:3306 -t 120
+        wait-for-it redis-cache:6379 -t 120
+        wait-for-it redis-queue:6379 -t 120
+        start=$(date +%s)
+        while true; do
+          if [[ -n "$(grep -hs ^ sites/common_site_config.json | jq -r '.db_host // empty')" ]] && \
+             [[ -n "$(grep -hs ^ sites/common_site_config.json | jq -r '.redis_cache // empty')" ]] && \
+             [[ -n "$(grep -hs ^ sites/common_site_config.json | jq -r '.redis_queue // empty')" ]]; then
+            echo "sites/common_site_config.json found"
+            break
+          fi
+          echo "Waiting for sites/common_site_config.json to be created"
+          sleep 5
+          if (( $(date +%s) - start > 120 )); then
+            echo "could not find sites/common_site_config.json with required keys"
+            exit 1
+          fi
+        done
+        bench new-site $$SITE_NAME --mariadb-user-host-login-scope='%' --admin-password=$$ERPNEXT_ADMIN_PASSWORD --db-root-username=root --db-root-password=$$DB_ROOT_PASSWORD --install-app erpnext
+        bench use $$SITE_NAME
+        /home/frappe/frappe-bench/env/bin/python - <<'PY'
+        import json
+        import os
+        import pymysql
+
+        site = os.environ["SITE_NAME"]
+        sites_path = "sites"
+        with open(f"{sites_path}/{site}/site_config.json") as f:
+            cfg = json.load(f)
+
+        db_name = cfg["db_name"]
+        db_password = cfg["db_password"]
+        db_host = os.environ.get("DB_HOST", "db")
+        root_password = os.environ["DB_ROOT_PASSWORD"]
+
+        connection = pymysql.connect(host=db_host, user="root", password=root_password, autocommit=True)
+        cursor = connection.cursor()
+
+        cursor.execute("SELECT Host FROM mysql.user WHERE User=%s", (db_name,))
+        hosts = cursor.fetchall()
+        print(f"Existing database users for {db_name}: {[host for (host,) in hosts]}", flush=True)
+        for (host,) in hosts:
+            cursor.execute(f"DROP USER IF EXISTS '{db_name}'@'{host}'")
+
+        cursor.execute(
+            f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_name}'@'%%' IDENTIFIED BY %s",
+            (db_password,),
+        )
+        print(f"Ensured privileges for {db_name}@'%'", flush=True)
+        cursor.execute("FLUSH PRIVILEGES")
+
+        cursor.close()
+        connection.close()
+        PY
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  post-setup:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_post_setup
+    restart: "no"
+    depends_on:
+      create-site:
+        condition: service_completed_successfully
+    environment:
+      SITE_NAME: ${SITE_NAME}
+      ERPNEXT_ADMIN_PASSWORD: ${ERPNEXT_ADMIN_PASSWORD}
+      SETUP_WIZARD_FULL_NAME: ${SETUP_WIZARD_FULL_NAME}
+      SETUP_WIZARD_EMAIL: ${SETUP_WIZARD_EMAIL}
+      SETUP_WIZARD_COMPANY: ${SETUP_WIZARD_COMPANY}
+      SETUP_WIZARD_ABBR: ${SETUP_WIZARD_ABBR}
+      SETUP_WIZARD_COUNTRY: ${SETUP_WIZARD_COUNTRY}
+      SETUP_WIZARD_TIMEZONE: ${SETUP_WIZARD_TIMEZONE}
+      SETUP_WIZARD_CURRENCY: ${SETUP_WIZARD_CURRENCY}
+      SETUP_WIZARD_LANGUAGE: ${SETUP_WIZARD_LANGUAGE}
+      SETUP_WIZARD_FY_START: ${SETUP_WIZARD_FY_START}
+      SETUP_WIZARD_FY_END: ${SETUP_WIZARD_FY_END}
+      SETUP_WIZARD_CHART: ${SETUP_WIZARD_CHART}
+      SETUP_WIZARD_INDUSTRY: ${SETUP_WIZARD_INDUSTRY}
+      SETUP_WIZARD_TAGLINE: ${SETUP_WIZARD_TAGLINE}
+      SETUP_WIZARD_SETUP_DEMO: ${SETUP_WIZARD_SETUP_DEMO}
+      SMTP_ENABLED: ${SMTP_ENABLED}
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT}
+      SMTP_USE_TLS: ${SMTP_USE_TLS}
+      SMTP_USE_SSL: ${SMTP_USE_SSL}
+      SMTP_LOGIN_REQUIRED: ${SMTP_LOGIN_REQUIRED}
+      SMTP_LOGIN: ${SMTP_LOGIN}
+      SMTP_PASSWORD: ${SMTP_PASSWORD}
+      SMTP_SENDER_EMAIL: ${SMTP_SENDER_EMAIL}
+      SMTP_ACCOUNT_NAME: ${SMTP_ACCOUNT_NAME}
+      SMTP_DOMAIN: ${SMTP_DOMAIN}
+    entrypoint: bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+        python - <<'PY'
+        import json
+        import os
+        import subprocess
+        import sys
+        import textwrap
+        
+        def get_env(name, default=None, required=False):
+            value = os.environ.get(name)
+            if value in (None, ""):
+                if required:
+                    print(f"Environment variable {name} is required", file=sys.stderr)
+                    sys.exit(1)
+                return default
+            return value
+        
+        site = get_env("SITE_NAME", required=True)
+        args = {
+            "currency": get_env("SETUP_WIZARD_CURRENCY", "USD"),
+            "full_name": get_env("SETUP_WIZARD_FULL_NAME", "Administrator"),
+            "company_name": get_env("SETUP_WIZARD_COMPANY", "Acme Corp"),
+            "timezone": get_env("SETUP_WIZARD_TIMEZONE", "UTC"),
+            "company_abbr": get_env("SETUP_WIZARD_ABBR", "AC"),
+            "industry": get_env("SETUP_WIZARD_INDUSTRY", "Manufacturing"),
+            "country": get_env("SETUP_WIZARD_COUNTRY", "United States"),
+            "fy_start_date": get_env("SETUP_WIZARD_FY_START", "2025-01-01"),
+            "fy_end_date": get_env("SETUP_WIZARD_FY_END", "2025-12-31"),
+            "language": get_env("SETUP_WIZARD_LANGUAGE", "english"),
+            "company_tagline": get_env("SETUP_WIZARD_TAGLINE", ""),
+            "email": get_env("SETUP_WIZARD_EMAIL", "admin@example.com"),
+            "password": get_env("ERPNEXT_ADMIN_PASSWORD", required=True),
+            "chart_of_accounts": get_env("SETUP_WIZARD_CHART", "Standard"),
+            "setup_demo": int(get_env("SETUP_WIZARD_SETUP_DEMO", "0") or 0),
+        }
+        print("Running ERPNext setup wizard automation with:")
+        for key, value in args.items():
+            if key == "password":
+                display = "***"
+            else:
+                display = value
+            print(f"  {key}: {display}")
+        
+        payload = json.dumps([args])
+        subprocess.check_call([
+            "bench",
+            "--site",
+            site,
+            "execute",
+            "frappe.desk.page.setup_wizard.setup_wizard.setup_complete",
+            "--args",
+            payload,
+        ])
+        subprocess.check_call([
+            "bench",
+            "--site",
+            site,
+            "set-admin-password",
+            "--logout-all-sessions",
+            args["password"],
+        ])
+        cleanup_script = textwrap.dedent(f"""
+            import frappe
+
+            frappe.init(site={site!r}, sites_path='sites')
+            frappe.connect()
+
+            new_admin_email = {args["email"]!r}
+            if new_admin_email and new_admin_email != 'admin@example.com':
+                admin = frappe.get_doc('User', 'Administrator')
+                if admin.email != new_admin_email:
+                    admin.email = new_admin_email
+                    admin.save(ignore_permissions=True)
+
+            frappe.db.commit()
+            frappe.destroy()
+        """)
+        subprocess.run(
+            ["bench", "--site", site, "console"],
+            input=cleanup_script + "\nexit()\n",
+            text=True,
+            check=True,
+        )
+        smtp_host = get_env("SMTP_HOST") if get_env("SMTP_ENABLED", "1") not in ("0", "false", "False", "") else None
+        if smtp_host:
+            def bench_set(key, value):
+                env = dict(os.environ)
+                if value is None:
+                    value = ""
+                subprocess.check_call([
+                    "bench",
+                    "--site",
+                    site,
+                    "set-config",
+                    key,
+                    str(value),
+                ], env=env)
+
+            smtp_port = get_env("SMTP_PORT", "1025")
+            smtp_port_int = int(smtp_port)
+            smtp_use_tls = get_env("SMTP_USE_TLS", "0") in ("1", "true", "True")
+            smtp_use_ssl = get_env("SMTP_USE_SSL", "0") in ("1", "true", "True")
+            smtp_login_required = get_env("SMTP_LOGIN_REQUIRED", "0") in ("1", "true", "True")
+            smtp_login = get_env("SMTP_LOGIN", "")
+            smtp_password = get_env("SMTP_PASSWORD", "")
+            smtp_email = get_env("SMTP_SENDER_EMAIL", "erpnext@example.com")
+            smtp_account_name = get_env("SMTP_ACCOUNT_NAME", "ERPNext Outgoing Mail")
+            smtp_domain = get_env("SMTP_DOMAIN", smtp_email.split("@", 1)[-1] if "@" in smtp_email else "local")
+
+            bench_set("mail_server", smtp_host)
+            bench_set("mail_port", smtp_port)
+            bench_set("mail_sender", smtp_email)
+            bench_set("mail_default_sender", smtp_email)
+            bench_set("mail_login_required", "1" if smtp_login_required else "0")
+            bench_set("mail_use_tls", "1" if smtp_use_tls else "0")
+            bench_set("mail_use_ssl", "1" if smtp_use_ssl else "0")
+            if smtp_login_required:
+                bench_set("mail_login", smtp_login)
+                bench_set("mail_password", smtp_password)
+            else:
+                bench_set("mail_login", "")
+                bench_set("mail_password", "")
+
+            console_script = textwrap.dedent(f"""
+                import frappe
+                frappe.init(site={site!r}, sites_path='sites')
+                frappe.connect()
+                smtp_server = {smtp_host!r}
+                smtp_port = {smtp_port_int}
+                use_tls = {1 if smtp_use_tls else 0}
+                use_ssl = {1 if smtp_use_ssl else 0}
+                login_required = {1 if smtp_login_required else 0}
+                smtp_login = {smtp_login!r} or None
+                smtp_password = {smtp_password!r} or None
+                email_id = {smtp_email!r}
+                account_name = {smtp_account_name!r}
+                if frappe.db.exists('Email Account', account_name):
+                    account = frappe.get_doc('Email Account', account_name)
+                else:
+                    account = frappe.new_doc('Email Account')
+                account.update({{
+                    'email_account_name': account_name,
+                    'email_id': email_id,
+                    'enable_outgoing': 1,
+                    'default_outgoing': 1,
+                    'enable_incoming': 0,
+                    'append_emails_to_sent_folder': 0,
+                    'smtp_server': smtp_server,
+                    'smtp_port': smtp_port,
+                    'use_tls': use_tls,
+                    'use_ssl_for_outgoing': use_ssl,
+                    'no_smtp_authentication': 0 if login_required else 1,
+                    'always_use_account_email_id_as_sender': 1,
+                }})
+                if login_required:
+                    account.login_id = smtp_login
+                    account.password = smtp_password
+                else:
+                    account.login_id = None
+                    account.password = None
+                account.save(ignore_permissions=True)
+                frappe.db.sql("update `tabEmail Account` set default_outgoing = 0 where name != %s", (account.name,))
+                frappe.db.commit()
+                frappe.destroy()
+            """)
+            subprocess.run(
+                ["bench", "--site", site, "console"],
+                input=console_script + "\nexit()\n",
+                text=True,
+                check=True,
+            )
+
+        PY
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  backend:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_backend
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      post-setup:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      FLAG_CONTENT: ${FLAG_CONTENT}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    entrypoint:
+      - /bin/bash
+    command:
+      - -lc
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+        if [ -f /home/frappe/.nvm/nvm.sh ]; then
+          . /home/frappe/.nvm/nvm.sh >/dev/null 2>&1 || true
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+        fi
+        printf '%s' "${FLAG_CONTENT}" > /home/frappe/flag.txt
+        exec /home/frappe/frappe-bench/env/bin/gunicorn \
+          --chdir=/home/frappe/frappe-bench/sites \
+          --bind=0.0.0.0:8000 \
+          --threads=4 \
+          --workers=2 \
+          --worker-class=gthread \
+          --worker-tmp-dir=/dev/shm \
+          --timeout=120 \
+          --preload \
+          frappe.app:application
+
+  websocket:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_websocket
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      post-setup:
+        condition: service_completed_successfully
+    command:
+      - node
+      - /home/frappe/frappe-bench/apps/frappe/socketio.js
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  queue-short:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_queue_short
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      post-setup:
+        condition: service_completed_successfully
+    command:
+      - bench
+      - worker
+      - --queue
+      - short,default
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  queue-long:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_queue_long
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      post-setup:
+        condition: service_completed_successfully
+    command:
+      - bench
+      - worker
+      - --queue
+      - long,default,short
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  scheduler:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_scheduler
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      post-setup:
+        condition: service_completed_successfully
+    command:
+      - bench
+      - schedule
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  frontend:
+    image: frappe/erpnext:${ERPNEXT_VERSION}
+    container_name: erpnext_frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+      websocket:
+        condition: service_started
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME}
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      PROXY_READ_TIMEOUT: 120
+      CLIENT_MAX_BODY_SIZE: 50m
+    command:
+      - nginx-entrypoint.sh
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    ports:
+      - "8000:8080"
+
+volumes:
+  db-data:
+  redis-queue-data:
+  sites:
+  logs:
